@@ -1,144 +1,202 @@
-import requests
-import concurrent.futures
+#!/usr/bin/env python3
+"""Aether Content Toolkit: local editorial checks for Instagram content."""
+from __future__ import annotations
+
 import argparse
+import csv
 import json
-import logging
-import time
-import random
+import re
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path, PureWindowsPath
+from typing import Any
 
-# ==========================================================
-# IG Toolkit - Basic CLI Utility
-# ==========================================================
+VERSION = "1.0.0"
+FIELDS = ("scheduled_at", "format", "caption", "media", "alt_text")
+FORMATS = {"photo", "reel", "story"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_SUFFIXES = {".mp4", ".mov"}
+HASHTAG = re.compile(r"(?<![\w#])#(\w+)", re.UNICODE)
 
-# Setting up professional logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-logger = logging.getLogger("IG_Toolkit")
 
-class IGToolkit:
-    def __init__(self, timeout=10):
-        self.timeout = timeout
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
-        }
-        self.valid_proxies = []
+def positive_int(value: str) -> int:
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return result
 
-    def check_single_proxy(self, proxy):
-        """Tests a single proxy against Instagram's public endpoint."""
-        url = "https://www.instagram.com/"
-        proxies = {"http": proxy, "https": proxy}
-        
-        try:
-            # Simulate slight human delay to avoid immediate ban
-            time.sleep(random.uniform(0.5, 1.5))
-            response = requests.get(url, headers=self.headers, proxies=proxies, timeout=self.timeout)
-            
-            if response.status_code == 200:
-                logger.info(f"[+] Alive: {proxy}")
-                self.valid_proxies.append(proxy)
-                return proxy
-            elif response.status_code == 429:
-                logger.warning(f"[-] Rate Limited: {proxy}")
-            else:
-                logger.debug(f"[-] Dead/Blocked ({response.status_code}): {proxy}")
-        except requests.exceptions.RequestException:
-            logger.debug(f"[-] Connection Error: {proxy}")
-        return None
 
-    def mass_proxy_check(self, proxy_list, threads=10):
-        """Checks a list of proxies concurrently."""
-        logger.info(f"Starting mass proxy check for {len(proxy_list)} proxies using {threads} threads...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
-            executor.map(self.check_single_proxy, proxy_list)
-        
-        logger.info(f"Check finished. Found {len(self.valid_proxies)} working proxies.")
-        return self.valid_proxies
+def caption_stats(text: str, max_chars: int = 2200, max_tags: int = 5) -> dict[str, Any]:
+    tags = [match.group(1).casefold() for match in HASHTAG.finditer(text)]
+    duplicates = sorted(tag for tag, count in Counter(tags).items() if count > 1)
+    warnings = []
+    if not text.strip():
+        warnings.append("empty_caption")
+    if len(text) > max_chars:
+        warnings.append("caption_over_budget")
+    if len(tags) > max_tags:
+        warnings.append("hashtag_over_budget")
+    if duplicates:
+        warnings.append("duplicate_hashtags")
+    return {
+        "characters": len(text),
+        "lines": len(text.splitlines()),
+        "hashtags": len(tags),
+        "unique_hashtags": len(set(tags)),
+        "warnings": warnings,
+    }
 
-    def get_user_metadata(self, username, proxy=None):
-        """Scrapes basic public metadata from a profile."""
-        url = f"https://www.instagram.com/{username}/?__a=1&__d=dis"
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        
-        logger.info(f"Fetching data for @{username}...")
-        try:
-            response = requests.get(url, headers=self.headers, proxies=proxies, timeout=self.timeout)
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                    user = data.get("graphql", {}).get("user", {})
-                    if not user:
-                        logger.warning("JSON structure changed or login required.")
-                        return None
-                    
-                    profile_info = {
-                        "username": user.get("username"),
-                        "full_name": user.get("full_name"),
-                        "followers": user.get("edge_followed_by", {}).get("count"),
-                        "following": user.get("edge_follow", {}).get("count"),
-                        "is_private": user.get("is_private"),
-                        "is_verified": user.get("is_verified")
-                    }
-                    logger.info(f"Success: @{username} has {profile_info['followers']} followers.")
-                    return profile_info
-                except ValueError:
-                    logger.error("Failed to parse JSON. Instagram might be blocking the request.")
-            else:
-                logger.error(f"Failed to fetch @{username}. Status code: {response.status_code}")
-        except Exception as e:
-            logger.error(f"Error fetching @{username}: {e}")
-        return None
 
-def main():
+def parse_schedule(value: str) -> datetime:
+    # Explicit offsets prevent ambiguous local times and DST guesses.
+    if "T" not in value:
+        raise ValueError("use ISO 8601 date and time with a UTC offset")
+    when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("include a UTC offset or Z")
+    return when.astimezone(timezone.utc)
+
+
+def media_path(root: Path, value: str) -> Path:
+    # Treat CSV paths as portable paths. Reject absolute paths on either OS,
+    # including Windows drive-relative forms, and traversal outside the root.
+    if not value or Path(value).is_absolute() or PureWindowsPath(value).anchor:
+        raise ValueError("media path must be relative")
+    relative = Path(value.replace("\\", "/"))
+    if ".." in relative.parts:
+        raise ValueError("media path must not contain '..'")
+    candidate = (root / relative).resolve()
+    if not candidate.is_relative_to(root.resolve()):
+        raise ValueError("media path leaves the selected root")
+    return candidate
+
+
+def inspect_plan(path: Path, max_chars: int = 2200, max_tags: int = 5,
+                 media_dir: Path | None = None) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    seen_times: set[datetime] = set()
+    seen_captions: set[str] = set()
+    count = 0
+
+    def add(row: int, code: str, severity: str = "warning") -> None:
+        issues.append({"row": row, "code": code, "severity": severity})
+
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, strict=True)
+        headers = reader.fieldnames or []
+        if not set(FIELDS).issubset(headers) or len(headers) != len(set(headers)):
+            raise ValueError("CSV must have unique columns: " + ", ".join(FIELDS))
+        for number, row in enumerate(reader, 2):
+            count += 1
+            if None in row or any(row.get(field) is None for field in FIELDS):
+                add(number, "malformed_row", "error")
+                continue
+            fmt = row["format"].strip().lower()
+            caption = row["caption"]
+            media = row["media"].strip()
+            alt = row["alt_text"].strip()
+            try:
+                when = parse_schedule(row["scheduled_at"].strip())
+                if when in seen_times:
+                    add(number, "duplicate_schedule")
+                seen_times.add(when)
+            except ValueError:
+                add(number, "invalid_schedule", "error")
+            if fmt not in FORMATS:
+                add(number, "unknown_format", "error")
+            for warning in caption_stats(caption, max_chars, max_tags)["warnings"]:
+                add(number, warning)
+            normalized = " ".join(caption.casefold().split())
+            if normalized:
+                if normalized in seen_captions:
+                    add(number, "duplicate_caption")
+                seen_captions.add(normalized)
+            if fmt == "photo" and not alt:
+                add(number, "missing_alt_text")
+            if not media:
+                add(number, "missing_media", "error")
+                continue
+            suffix = Path(media).suffix.lower()
+            allowed = (IMAGE_SUFFIXES if fmt == "photo" else
+                       VIDEO_SUFFIXES if fmt == "reel" else
+                       IMAGE_SUFFIXES | VIDEO_SUFFIXES)
+            if fmt in FORMATS and suffix not in allowed:
+                add(number, "unexpected_media_extension", "error")
+            try:
+                candidate = media_path(media_dir or path.parent, media)
+                if media_dir is not None and not candidate.is_file():
+                    add(number, "media_not_found", "error")
+            except (OSError, ValueError):
+                add(number, "invalid_media_path", "error")
+
+    return {
+        "rows": count,
+        "errors": sum(item["severity"] == "error" for item in issues),
+        "warnings": sum(item["severity"] == "warning" for item in issues),
+        "issues": issues,
+    }
+
+
+def output(result: dict[str, Any], json_mode: bool) -> None:
+    if json_mode:
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+    elif "rows" in result:
+        print(f"Checked {result['rows']} row(s): {result['errors']} error(s), "
+              f"{result['warnings']} warning(s).")
+        for issue in result["issues"]:
+            print(f"  row {issue['row']} | {issue['severity'].upper()} | {issue['code']}")
+    else:
+        print(f"{result['characters']} characters | {result['lines']} lines | "
+              f"{result['hashtags']} hashtags ({result['unique_hashtags']} unique)")
+        for warning in result["warnings"]:
+            print(f"  WARNING | {warning}")
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="CLI Instagram Toolkit. Note: For enterprise mass-automation & GUI, check https://aethertools.com/",
-        epilog="Use responsibly. API limits apply."
-    )
-    
-    parser.add_argument("-p", "--proxies", help="Path to txt file with proxies (IP:PORT)", type=str)
-    parser.add_argument("-t", "--threads", help="Number of threads for proxy checking", type=int, default=5)
-    parser.add_argument("-u", "--username", help="Target Instagram username to scrape", type=str)
-    parser.add_argument("-o", "--output", help="Output JSON file name", type=str, default="results.json")
-    
-    args = parser.parse_args()
-    
-    # Show help and gentle promo if no arguments provided
-    if not (args.proxies or args.username):
-        parser.print_help()
-        print("\n=========================================================================")
-        print("[INFO] Getting blocked? Need to run 1000+ accounts without coding?")
-        print("[INFO] Download Aether Tools (Desktop GUI + Anti-Detect) -> https://aethertools.com/")
-        print("=========================================================================\n")
-        return
+        description="Aether Content Toolkit — offline editorial checks; no login or network requests.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="create an empty content calendar template")
+    init.add_argument("calendar", type=Path)
+    caption = commands.add_parser("caption", help="inspect a caption")
+    source = caption.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text")
+    source.add_argument("--file", type=Path)
+    check = commands.add_parser("check", help="validate a content calendar CSV")
+    check.add_argument("calendar", type=Path)
+    check.add_argument("--media-dir", type=Path, help="optionally check local file existence")
+    for command in (caption, check):
+        command.add_argument("--max-chars", type=positive_int, default=2200)
+        command.add_argument("--max-tags", type=positive_int, default=5)
+        command.add_argument("--json", action="store_true", help="machine-readable output")
+    return parser
 
-    # Initialize toolkit
-    toolkit = IGToolkit()
-    results = {}
 
-    if args.proxies:
-        try:
-            with open(args.proxies, 'r') as f:
-                proxy_list = [line.strip() for line in f if line.strip()]
-            valid = toolkit.mass_proxy_check(proxy_list, threads=args.threads)
-            results["valid_proxies"] = valid
-        except FileNotFoundError:
-            logger.error(f"Proxy file not found: {args.proxies}")
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "init":
+            with args.calendar.open("x", encoding="utf-8", newline="") as stream:
+                csv.writer(stream).writerow(FIELDS)
+            print("Created calendar template.")
+            return 0
+        if args.command == "caption":
+            text = args.text if args.text is not None else args.file.read_text(encoding="utf-8-sig")
+            output(caption_stats(text, args.max_chars, args.max_tags), args.json)
+            return 0
+        if args.media_dir is not None and not args.media_dir.is_dir():
+            raise ValueError("media root must be an existing directory")
+        result = inspect_plan(args.calendar, args.max_chars, args.max_tags, args.media_dir)
+        output(result, args.json)
+        return 1 if result["errors"] else 0
+    except (OSError, ValueError, csv.Error, UnicodeError) as exc:
+        # Keep report output free of caption contents and local file paths.
+        print(f"Could not complete the command ({type(exc).__name__}). Check the input and --help.",
+              file=sys.stderr)
+        return 2
 
-    if args.username:
-        # Use a random valid proxy if available
-        proxy_to_use = random.choice(toolkit.valid_proxies) if toolkit.valid_proxies else None
-        user_data = toolkit.get_user_metadata(args.username, proxy=proxy_to_use)
-        if user_data:
-            results["scraped_user"] = user_data
-
-    if results:
-        with open(args.output, 'w', encoding='utf-8') as f:
-            json.dump(results, f, indent=4)
-        logger.info(f"Results saved to {args.output}")
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -8,6 +8,8 @@
 
 Catch editorial issues before a post is ready to publish. The toolkit checks captions and CSV calendars entirely on your computer, without logging in, scraping profiles, requiring API credentials, or making network requests.
 
+**Version 2.0.0:** the new offline toolkit replaces the legacy v1 script. The old command-line flags have been retired; use the commands below.
+
 ## What it does
 
 | Tool | Purpose |

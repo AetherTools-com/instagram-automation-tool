@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 FIELDS = ("scheduled_at", "format", "caption", "media", "alt_text")
 FORMATS = {"photo", "reel", "story"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}

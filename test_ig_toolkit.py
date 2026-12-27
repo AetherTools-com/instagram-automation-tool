@@ -28,6 +28,11 @@ class TestToolkit(unittest.TestCase):
             [sys.executable, str(Path(__file__).with_name("ig_toolkit.py")), *map(str, args)],
             capture_output=True, text=True, encoding="utf-8")
 
+    def test_version(self):
+        result = self.run_cli("--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "2.0.0")
+
     def test_caption_counts_unicode_and_duplicate_tags(self):
         result = caption_stats("你好 Café #Art #art", max_chars=5, max_tags=1)
         self.assertEqual(result["hashtags"], 2)
